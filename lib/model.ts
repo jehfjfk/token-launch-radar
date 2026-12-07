@@ -42,7 +42,7 @@ export interface Snapshot {
   watchlist: string[];
 }
 
-export const MODEL_VERSION = 'radar-2';
+export const MODEL_VERSION = 'radar-3';
 export const GROWTH_WEIGHT = 0.5;
 export const GROWTH_FLOOR = -60;
 export const GROWTH_CAP = 120;
@@ -57,17 +57,26 @@ export const LIVE_ROWS = 24;
 
 export type MultipleBasis = 'category' | 'market' | 'fallback';
 
+export interface PeerRef {
+  name: string;
+  category: string;
+  tvl_usd: number;
+  ratio: number;
+}
+
 export interface CalibrationEntry {
   category: string;
   multiple: number;
   sample_size: number;
   basis: MultipleBasis;
+  peers: PeerRef[];
 }
 
 export interface Calibration {
-  byCategory: Map<string, { multiple: number; sample_size: number }>;
+  byCategory: Map<string, { multiple: number; sample_size: number; peers: PeerRef[] }>;
   marketMultiple: number;
   marketSample: number;
+  marketPeers: PeerRef[];
 }
 
 export interface Breakdown {
@@ -154,6 +163,7 @@ export interface RadarData {
   live_ratio_min: number;
   live_ratio_max: number;
   calibration: CalibrationEntry[];
+  market_peers: PeerRef[];
   watchlist_size: number;
   board_size: number;
   early_size: number;
@@ -192,6 +202,8 @@ function median(values: number[]): number {
 export function calibrate(snapshot: Snapshot): Calibration {
   const all: number[] = [];
   const grouped = new Map<string, number[]>();
+  const peersByCategory = new Map<string, PeerRef[]>();
+  const marketPeers: PeerRef[] = [];
   for (const p of snapshot.protocols) {
     if (p.mcap_usd === null || p.mcap_usd <= 0 || p.tvl_usd <= 0) continue;
     const ratio = p.mcap_usd / p.tvl_usd;
@@ -200,15 +212,23 @@ export function calibrate(snapshot: Snapshot): Calibration {
     const list = grouped.get(key) ?? [];
     list.push(ratio);
     grouped.set(key, list);
+    const peer: PeerRef = { name: p.name, category: key, tvl_usd: p.tvl_usd, ratio: round4(ratio) };
+    const peers = peersByCategory.get(key) ?? [];
+    peers.push(peer);
+    peersByCategory.set(key, peers);
+    marketPeers.push(peer);
   }
-  const byCategory = new Map<string, { multiple: number; sample_size: number }>();
+  const byCategory = new Map<string, { multiple: number; sample_size: number; peers: PeerRef[] }>();
   for (const [key, list] of grouped) {
-    byCategory.set(key, { multiple: round4(median(list)), sample_size: list.length });
+    const peers = (peersByCategory.get(key) ?? []).sort((a, b) => a.ratio - b.ratio || (a.name < b.name ? -1 : 1));
+    byCategory.set(key, { multiple: round4(median(list)), sample_size: list.length, peers });
   }
+  marketPeers.sort((a, b) => a.tvl_usd - b.tvl_usd || (a.name < b.name ? -1 : 1));
   return {
     byCategory,
     marketMultiple: all.length > 0 ? round4(median(all)) : FALLBACK_MULTIPLE,
     marketSample: all.length,
+    marketPeers,
   };
 }
 
@@ -341,6 +361,15 @@ function chainOf(p: SnapshotProtocol): string {
 
 function money(n: number): string {
   if (n < 1) return `$${n.toFixed(2)}`;
+  return `$${Math.round(n).toLocaleString('en-US')}`;
+}
+
+/** Compact TVL label, byte-identical to fmtUsd() in dashboard/app.js so the
+ *  farm plan the page regenerates matches board.json character for character. */
+function tvlShort(n: number): string {
+  if (Math.abs(n) >= 1e9) return `$${(n / 1e9).toFixed(2)}B`;
+  if (Math.abs(n) >= 1e6) return `$${(n / 1e6).toFixed(1)}M`;
+  if (Math.abs(n) >= 1e3) return `$${Math.round(n / 1e3)}K`;
   return `$${Math.round(n).toLocaleString('en-US')}`;
 }
 
@@ -591,6 +620,16 @@ export function farmSteps(p: SnapshotProtocol, b: Breakdown): FarmStep[] {
     });
   }
 
+  const g = gasRange(chain);
+  const oneTime = `${money(g.lo * 5)}–${money(g.hi * 5)}`;
+  const weekly = `${money(g.lo * 2)}–${money(g.hi * 2)}`;
+  const totalGas = `${money(g.lo * (5 + 2 * weeks))}–${money(g.hi * (5 + 2 * weeks))}`;
+  steps.push({
+    text: `Plan totals for ${p.name}: ${size} of capital held at least ${hold} days; one-time setup and entry gas about ${oneTime}, weekly upkeep about ${weekly} and ~20 minutes. Entry screen: snapshot TVL ${tvlShort(p.tvl_usd)}; pause new deposits if the 7-day TVL change drops below -25%, exit if TVL halves, and keep this protocol under 5% of farm capital.`,
+    cost: `total gas over ${weeks} weeks about ${totalGas}, plus the ${size} position itself`,
+    time: `${hold} days minimum hold; ~20 minutes a week`,
+  });
+
   steps.push({
     text: `Check ${p.name}'s own points or rewards page and claim only through links it publishes, then withdraw or roll the position deliberately; log wallet, dates, amounts and transaction hashes.`,
     cost: `${gasText(chain, 1)} to claim; never pay a third party to claim`,
@@ -625,13 +664,14 @@ export function buildRadar(snapshot: Snapshot): { board: BoardRow[]; radar: Rada
   const boardCategories = [...new Set(board.map((r) => categoryKey(r.category)))].sort();
   const calibration: CalibrationEntry[] = boardCategories.map((category) => {
     const entry = cal.byCategory.get(category);
+    const peers = entry?.peers ?? [];
     if (entry !== undefined && entry.sample_size >= MIN_CATEGORY_SAMPLE) {
-      return { category, multiple: entry.multiple, sample_size: entry.sample_size, basis: 'category' as const };
+      return { category, multiple: entry.multiple, sample_size: entry.sample_size, basis: 'category' as const, peers };
     }
     if (cal.marketSample > 0) {
-      return { category, multiple: cal.marketMultiple, sample_size: entry?.sample_size ?? 0, basis: 'market' as const };
+      return { category, multiple: cal.marketMultiple, sample_size: entry?.sample_size ?? 0, basis: 'market' as const, peers };
     }
-    return { category, multiple: FALLBACK_MULTIPLE, sample_size: 0, basis: 'fallback' as const };
+    return { category, multiple: FALLBACK_MULTIPLE, sample_size: 0, basis: 'fallback' as const, peers };
   });
   const liveRatios = snapshot.protocols
     .filter((p) => p.mcap_usd !== null && p.mcap_usd > 0 && p.tvl_usd > 0)
@@ -646,6 +686,7 @@ export function buildRadar(snapshot: Snapshot): { board: BoardRow[]; radar: Rada
     live_ratio_min: liveRatios.length > 0 ? round4(Math.min(...liveRatios)) : 0,
     live_ratio_max: liveRatios.length > 0 ? round4(Math.max(...liveRatios)) : 0,
     calibration,
+    market_peers: cal.marketPeers,
     watchlist_size: snapshot.watchlist.length,
     board_size: board.length,
     early_size: board.filter((r) => !r.watchlist).length,
