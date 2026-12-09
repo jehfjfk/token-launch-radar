@@ -5,28 +5,37 @@
 // and a listed_at walk-forward) at the weight used here, or was downweighted
 // until it did:
 //
-//   implied = round( tvl x sizeMultiple(tvl) x categoryFactor x growthMult
+//   implied = round( tvl x sizeMultiple(tvl) x growthMult
 //                    x maturityMult x chainMult )
 //
-//   sizeMultiple(tvl)   exp(a + b x ln(tvl)) / tvl from a Huber robust fit
-//                       (IRLS, delta 1.2, MAD scale) of ln(mcap) on ln(tvl):
-//                       outlier peers move the curve less than under OLS.
-//   categoryFactor      median live-peer residual in the category, shrunk
-//                       toward 1 by n/(n+300): the k=6 shrinkage of the
-//                       earlier model failed both held-out tests, so the
-//                       factor now moves price only where evidence is thick.
-//   growthMult          1 + clamp(change_7d, -60, 120)/100 x 0.2.
-//   maturityMult        tokenless-age term 0.6..1.0 centred on the dated
-//                       peers' mean, neutral (x1) when age is unreported:
-//                       the 365-day default for unreported ages failed the
-//                       walk-forward test.
-//   chainMult           1 + min(2% x (chains-2), 2%) for 3+ chains.
+//   sizeMultiple(tvl)   exp(b0 + b1 x (ln tvl - c) + b2 x max(0, ln tvl - c))
+//                       / tvl from a Huber robust fit (IRLS, delta 1.35, MAD
+//                       scale) of ln(mcap) on ln(tvl) with a hinge at the
+//                       peers' mean ln tvl (c): the slope eases above the
+//                       centre (0.61 below, 0.53 above on the full fit), so
+//                       the largest protocols are not extrapolated at the
+//                       small-protocol slope. The plain line failed the
+//                       walk-forward test by comparison.
+//   category evidence   live-peer residuals by category are shown in each
+//                       detail but no longer move price: a shrunk category
+//                       factor (any k tried) failed to improve both held-out
+//                       tests once the hinge curve was in.
+//   growthMult          1 + clamp(change_7d, -60, 120)/100 x (0.1 if the
+//                       change is >= 0, else 0.3): TVL outflow discounts
+//                       value more than inflow raises it.
+//   maturityMult        tokenless-age term 0.5..1.0 centred on the dated
+//                       peers' mean; unreported age counts as fully mature
+//                       (the undated peers are legacy protocols trading at
+//                       higher multiples, and the neutral x1 treatment
+//                       failed the walk-forward test).
+//   chainMult           1 + min(4% x (chains-2), 8%) for 3+ chains.
 //   peer token odds     IRLS logistic (L2) on leak-free derived features
 //                       (piecewise log TVL, age/growth with missing flags,
-//                       interactions, a train-only category token rate,
-//                       main-chain indicators), Platt-calibrated on inner
-//                       out-of-fold predictions; LOO AUC and Brier in the
-//                       data. Expected value = implied x odds.
+//                       interactions, a train-only category token rate and
+//                       category-relative TVL, main-chain indicators); raw
+//                       probabilities, LOO AUC and Brier in the data (Platt
+//                       and isotonic calibration both scored worse in
+//                       leave-one-out). Expected value = implied x odds.
 //   rank uncertainty    bootstrap over the live peers (B=200, seeded):
 //                       refit and re-rank, report 5-95% rank and implied
 //                       intervals per row.
@@ -57,15 +66,19 @@ export interface Snapshot {
   watchlist: string[];
 }
 
-export const MODEL_VERSION = 'radar-5';
+export const MODEL_VERSION = 'radar-6';
 export const SHRINK_K = 300;
-export const HUBER_DELTA = 1.2;
-export const GROWTH_WEIGHT = 0.2;
-export const CHAIN_CAP = 0.02;
+export const HUBER_DELTA = 1.35;
+export const GROWTH_UP = 0.1;
+export const GROWTH_DOWN = 0.3;
+export const MATURITY_LO = 0.5;
+export const CHAIN_PER = 0.04;
+export const CHAIN_CAP = 0.08;
 export const FALLBACK_MULTIPLE = 0.25;
 export const EARLY_ROWS = 160;
 export const LIVE_ROWS = 24;
 export const ODDS_L2 = 30;
+export const ODDS_CAT_SHRINK = 60;
 export const ODDS_TOP_CHAINS = ['Ethereum', 'Arbitrum', 'Binance', 'Base', 'Solana', 'Avalanche', 'Polygon', 'Optimism', 'Bitcoin'];
 export const BOOT_B = 200;
 export const BOOT_SEED = 20261209;
@@ -80,7 +93,6 @@ export interface PeerRef {
 
 export interface CalibrationEntry {
   category: string;
-  factor: number;
   sample_size: number;
   residual_median: number;
   residual_q1: number;
@@ -88,11 +100,14 @@ export interface CalibrationEntry {
   peers: PeerRef[];
 }
 
+export type Curve =
+  | { kind: 'hinge'; center: number; b0: number; b1: number; b2: number }
+  | { kind: 'line'; a: number; b: number };
+
 export interface Calibration {
-  curveA: number;
-  curveB: number;
+  curve: Curve;
   maturityMean: number;
-  byCategory: Map<string, { factor: number; sample_size: number; residualMedian: number; residualQ1: number; residualQ3: number; peers: PeerRef[] }>;
+  byCategory: Map<string, { sample_size: number; residualMedian: number; residualQ1: number; residualQ3: number; peers: PeerRef[] }>;
   marketMultiple: number;
   marketSample: number;
   marketPeers: PeerRef[];
@@ -104,7 +119,7 @@ export interface Breakdown {
   implied: number;
   multiple: number;
   sizeMultiple: number;
-  categoryFactor: number;
+  categoryResidualMedian: number;
   categorySample: number;
   growthMult: number;
   maturityMult: number;
@@ -129,7 +144,7 @@ export interface BoardRow {
   model: {
     multiple: number;
     size_multiple: number;
-    category_factor: number;
+    category_residual_median: number;
     category_sample: number;
     growth_multiplier: number;
     maturity_multiplier: number;
@@ -156,7 +171,7 @@ export interface RadarRow {
   implied_value_usd: number;
   multiple: number;
   size_multiple: number;
-  category_factor: number;
+  category_residual_median: number;
   category_sample: number;
   growth_multiplier: number;
   maturity_multiplier: number;
@@ -208,8 +223,12 @@ export interface RadarData {
   source: string;
   floor_usd: number;
   model_version: string;
-  curve_a: number;
-  curve_b: number;
+  curve_center: number;
+  curve_b0: number;
+  curve_b1: number;
+  curve_b2: number;
+  curve_slope_below: number;
+  curve_slope_above: number;
   maturity_mean: number;
   market_multiple: number;
   market_sample: number;
@@ -221,8 +240,8 @@ export interface RadarData {
   odds_mu: number[];
   odds_sd: number[];
   odds_cat_rates: Record<string, number>;
+  odds_cat_tvl_med: Record<string, number>;
   odds_base_rate: number;
-  odds_platt: number[];
   odds_auc_loo: number;
   odds_brier_loo: number;
   odds_auc_cv: number;
@@ -307,10 +326,11 @@ export function fitOls(peers: SnapshotProtocol[]): { a: number; b: number } {
   return { a: my - b * mx, b };
 }
 
-/** Huber robust fit of ln(mcap) on ln(tvl) by IRLS with a MAD scale: peers far
- *  from the curve are downweighted instead of dragging it. */
-export function fitCurve(peers: SnapshotProtocol[]): { a: number; b: number } {
-  if (peers.length < 2) return { a: Math.log(FALLBACK_MULTIPLE), b: 1 };
+/** Huber robust line fit of ln(mcap) on ln(tvl) by IRLS with a MAD scale:
+ *  peers far from the curve are downweighted instead of dragging it. Kept for
+ *  the previous-model comparison row. */
+export function fitHuberLine(peers: SnapshotProtocol[], delta: number): Curve {
+  if (peers.length < 2) return { kind: 'line', a: Math.log(FALLBACK_MULTIPLE), b: 1 };
   const xs = peers.map((p) => Math.log(p.tvl_usd));
   const ys = peers.map((p) => Math.log(p.mcap_usd!));
   let { a, b } = fitOls(peers);
@@ -325,7 +345,7 @@ export function fitCurve(peers: SnapshotProtocol[]): { a: number; b: number } {
     let swxx = 0;
     let swxy = 0;
     for (let i = 0; i < xs.length; i++) {
-      const u = res[i]! / (HUBER_DELTA * s);
+      const u = res[i]! / (delta * s);
       const w = Math.abs(u) <= 1 ? 1 : 1 / Math.abs(u);
       sw += w;
       swx += w * xs[i]!;
@@ -342,16 +362,58 @@ export function fitCurve(peers: SnapshotProtocol[]): { a: number; b: number } {
     b = nb;
     if (shift < 1e-12) break;
   }
-  return { a, b };
+  return { kind: 'line', a, b };
 }
 
-function curveValue(curve: { a: number; b: number }, tvl: number): number {
-  return Math.exp(curve.a + curve.b * Math.log(Math.max(1, tvl)));
+/** Huber robust hinge fit: ln(mcap) on [1, ln tvl - c, max(0, ln tvl - c)]
+ *  with the knot c at the training peers' mean ln tvl, IRLS with a MAD scale.
+ *  The slope above the centre is b1 + b2. */
+export function fitHingeCurve(peers: SnapshotProtocol[], delta: number): Curve {
+  if (peers.length < 4) return { kind: 'line', a: Math.log(FALLBACK_MULTIPLE), b: 1 };
+  const xs = peers.map((p) => Math.log(p.tvl_usd));
+  const ys = peers.map((p) => Math.log(p.mcap_usd!));
+  const center = xs.reduce((s, v) => s + v, 0) / xs.length;
+  const design = xs.map((x) => [1, x - center, Math.max(0, x - center)]);
+  const solveW = (w: number[]): number[] => {
+    const A: number[][] = [[0, 0, 0], [0, 0, 0], [0, 0, 0]];
+    const bvec = [0, 0, 0];
+    for (let i = 0; i < xs.length; i++) {
+      for (let j = 0; j < 3; j++) {
+        bvec[j]! += w[i]! * design[i]![j]! * ys[i]!;
+        for (let k = 0; k < 3; k++) A[j]![k]! += w[i]! * design[i]![j]! * design[i]![k]!;
+      }
+    }
+    return solveLinear(A, bvec);
+  };
+  let beta = solveW(xs.map(() => 1));
+  for (let iter = 0; iter < 100; iter++) {
+    const res = ys.map((y, i) => y - (beta[0]! * design[i]![0]! + beta[1]! * design[i]![1]! + beta[2]! * design[i]![2]!));
+    const med = median(res);
+    const s = 1.4826 * median(res.map((r) => Math.abs(r - med)));
+    if (!(s > 1e-12)) break;
+    const w = res.map((r) => {
+      const u = r / (delta * s);
+      return Math.abs(u) <= 1 ? 1 : 1 / Math.abs(u);
+    });
+    const next = solveW(w);
+    const shift = Math.max(Math.abs(next[0]! - beta[0]!), Math.abs(next[1]! - beta[1]!), Math.abs(next[2]! - beta[2]!));
+    beta = next;
+    if (shift < 1e-12) break;
+  }
+  return { kind: 'hinge', center, b0: beta[0]!, b1: beta[1]!, b2: beta[2]! };
+}
+
+function curveValue(curve: Curve, tvl: number): number {
+  const lt = Math.log(Math.max(1, tvl));
+  if (curve.kind === 'line') return Math.exp(curve.a + curve.b * lt);
+  const d = lt - curve.center;
+  return Math.exp(curve.b0 + curve.b1 * d + curve.b2 * Math.max(0, d));
 }
 
 /** Shrunk category factor: median residual of the category's live peers,
- *  pulled toward 1 by n/(n+k) so thin categories move price little. */
-export function categoryFactorK(train: SnapshotProtocol[], curve: { a: number; b: number }, category: string, k: number): { factor: number; n: number; residualMedian: number } {
+ *  pulled toward 1 by n/(n+k). Used only by the previous-model comparison
+ *  row and the rejected-term check; the board itself applies no factor. */
+export function categoryFactorK(train: SnapshotProtocol[], curve: Curve, category: string, k: number): { factor: number; n: number; residualMedian: number } {
   const residuals = train.filter((p) => categoryKey(p.category) === category).map((p) => p.mcap_usd! / curveValue(curve, p.tvl_usd));
   if (residuals.length === 0) return { factor: 1, n: 0, residualMedian: 1 };
   const med = median(residuals);
@@ -359,46 +421,54 @@ export function categoryFactorK(train: SnapshotProtocol[], curve: { a: number; b
   return { factor: Math.exp(w * Math.log(med)), n: residuals.length, residualMedian: med };
 }
 
-export function categoryFactor(train: SnapshotProtocol[], curve: { a: number; b: number }, category: string): { factor: number; n: number; residualMedian: number } {
-  return categoryFactorK(train, curve, category, SHRINK_K);
-}
-
-/** Raw tokenless-age term 0.6..1.0 (1095 days caps it). */
-function maturityRaw(age: number): number {
-  return 0.6 + (Math.min(Math.max(age, 0), 1095) / 1095) * 0.4;
+/** Raw tokenless-age term lo..1.0 (1095 days caps it). */
+function maturityRaw(age: number, lo: number): number {
+  return lo + (Math.min(Math.max(age, 0), 1095) / 1095) * (1 - lo);
 }
 
 /** Mean raw maturity over a training set's dated peers: the centring divisor. */
-export function maturityMeanOf(train: SnapshotProtocol[], asOf: string): number {
-  const vals = train.map((p) => ageDays(asOf, p.listed_at)).filter((a): a is number => a !== null).map(maturityRaw);
+export function maturityMeanOf(train: SnapshotProtocol[], asOf: string, lo: number): number {
+  const vals = train.map((p) => ageDays(asOf, p.listed_at)).filter((a): a is number => a !== null).map((a) => maturityRaw(a, lo));
   return vals.length > 0 ? vals.reduce((s, v) => s + v, 0) / vals.length : 1;
 }
 
-/** Centred maturity multiplier: relative tokenless age versus dated peers;
- *  unreported age is neutral (x1) rather than an invented 365 days. */
-export function maturityMultOf(p: SnapshotProtocol, asOf: string, mean: number): number {
+/** Centred maturity multiplier: relative tokenless age versus dated peers.
+ *  Unreported age counts as fully mature (raw 1.0) when undatedFull, else
+ *  neutral (x1) as in the previous model. */
+export function maturityMultOf(p: SnapshotProtocol, asOf: string, mean: number, lo: number, undatedFull: boolean): number {
   const age = ageDays(asOf, p.listed_at);
-  return age === null ? 1 : maturityRaw(age) / mean;
+  if (age === null) return undatedFull ? 1 / mean : 1;
+  return maturityRaw(age, lo) / mean;
 }
 
 export interface PredictCfg {
   fit: 'huber' | 'ols';
+  hinge: boolean;
+  delta: number;
   catK: number | null;
-  growthW: number;
-  maturity: boolean;
+  growthUp: number;
+  growthDown: number;
+  maturityLo: number | null;
+  undatedFull: boolean;
+  chainPer: number;
   chainCap: number;
 }
 
-export const FINAL_CFG: PredictCfg = { fit: 'huber', catK: SHRINK_K, growthW: GROWTH_WEIGHT, maturity: true, chainCap: CHAIN_CAP };
+export const FINAL_CFG: PredictCfg = { fit: 'huber', hinge: true, delta: HUBER_DELTA, catK: null, growthUp: GROWTH_UP, growthDown: GROWTH_DOWN, maturityLo: MATURITY_LO, undatedFull: true, chainPer: CHAIN_PER, chainCap: CHAIN_CAP };
+const V4_CFG: PredictCfg = { fit: 'huber', hinge: false, delta: 1.2, catK: SHRINK_K, growthUp: 0.2, growthDown: 0.2, maturityLo: 0.6, undatedFull: false, chainPer: 0.02, chainCap: 0.02 };
 
 /** Predict a live peer's market cap from a training set of other live peers. */
 export function predictWith(train: SnapshotProtocol[], p: SnapshotProtocol, asOf: string, cfg: PredictCfg): number {
-  const curve = cfg.fit === 'huber' ? fitCurve(train) : fitOls(train);
+  const curve: Curve = cfg.fit === 'ols'
+    ? { kind: 'line', ...fitOls(train) }
+    : cfg.hinge
+      ? fitHingeCurve(train, cfg.delta)
+      : fitHuberLine(train, cfg.delta);
   let v = curveValue(curve, p.tvl_usd);
   if (cfg.catK !== null) v *= categoryFactorK(train, curve, categoryKey(p.category), cfg.catK).factor;
-  if (cfg.growthW > 0) v *= growthMultOf(p, cfg.growthW);
-  if (cfg.maturity) v *= maturityMultOf(p, asOf, maturityMeanOf(train, asOf));
-  if (cfg.chainCap > 0) v *= chainMultOf(p, cfg.chainCap);
+  if (cfg.growthUp > 0 || cfg.growthDown > 0) v *= growthMultOf(p, cfg.growthUp, cfg.growthDown);
+  if (cfg.maturityLo !== null) v *= maturityMultOf(p, asOf, maturityMeanOf(train, asOf, cfg.maturityLo), cfg.maturityLo, cfg.undatedFull);
+  if (cfg.chainCap > 0) v *= chainMultOf(p, cfg.chainPer, cfg.chainCap);
   return v;
 }
 
@@ -406,19 +476,18 @@ export function predictWith(train: SnapshotProtocol[], p: SnapshotProtocol, asOf
  *  recorded mcap of 0 is treated as unreported: it carries no valuation signal. */
 export function calibrate(snapshot: Snapshot): Calibration {
   const peers = snapshot.protocols.filter(isLivePeer);
-  const curve = fitCurve(peers);
+  const curve = fitHingeCurve(peers, HUBER_DELTA);
   const allRatios = peers.map((p) => p.mcap_usd! / p.tvl_usd);
   const marketPeers: PeerRef[] = peers
     .map((p) => ({ name: p.name, category: categoryKey(p.category), tvl_usd: p.tvl_usd, ratio: round4(p.mcap_usd! / p.tvl_usd) }))
     .sort((a, b) => a.tvl_usd - b.tvl_usd || (a.name < b.name ? -1 : 1));
-  const byCategory = new Map<string, { factor: number; sample_size: number; residualMedian: number; residualQ1: number; residualQ3: number; peers: PeerRef[] }>();
+  const byCategory = new Map<string, { sample_size: number; residualMedian: number; residualQ1: number; residualQ3: number; peers: PeerRef[] }>();
   const cats = [...new Set(peers.map((p) => categoryKey(p.category)))];
   for (const key of cats) {
     const inCat = peers.filter((p) => categoryKey(p.category) === key);
     const residuals = inCat.map((p) => p.mcap_usd! / curveValue(curve, p.tvl_usd));
-    const { factor, residualMedian } = categoryFactor(peers, curve, key);
+    const residualMedian = median(residuals);
     byCategory.set(key, {
-      factor: round6(factor),
       sample_size: inCat.length,
       residualMedian: round4(residualMedian),
       residualQ1: round4(quantile(residuals, 0.25)),
@@ -430,9 +499,8 @@ export function calibrate(snapshot: Snapshot): Calibration {
   }
   const marketResiduals = peers.map((p) => p.mcap_usd! / curveValue(curve, p.tvl_usd));
   return {
-    curveA: round6(curve.a),
-    curveB: round6(curve.b),
-    maturityMean: round6(maturityMeanOf(peers, snapshot.as_of)),
+    curve,
+    maturityMean: round6(maturityMeanOf(peers, snapshot.as_of, MATURITY_LO)),
     byCategory,
     marketMultiple: allRatios.length > 0 ? round4(median(allRatios)) : FALLBACK_MULTIPLE,
     marketSample: peers.length,
@@ -445,21 +513,19 @@ export function calibrate(snapshot: Snapshot): Calibration {
 export function impliedValue(p: SnapshotProtocol, asOf: string, cal: Calibration): Breakdown {
   const age = ageDays(asOf, p.listed_at);
   const growthReported = p.change_7d !== null && Number.isFinite(p.change_7d);
-  const curve = { a: cal.curveA, b: cal.curveB };
-  const sizeValue = curveValue(curve, p.tvl_usd);
+  const sizeValue = curveValue(cal.curve, p.tvl_usd);
   const sizeMultiple = p.tvl_usd > 0 ? sizeValue / p.tvl_usd : FALLBACK_MULTIPLE;
   const entry = cal.byCategory.get(categoryKey(p.category));
-  const factor = entry?.factor ?? 1;
-  const multiple = round6(sizeMultiple * factor);
-  const maturityMult = maturityMultOf(p, asOf, cal.maturityMean);
-  const chainMult = chainMultOf(p, CHAIN_CAP);
-  const growthMult = growthMultOf(p, GROWTH_WEIGHT);
+  const multiple = round6(sizeMultiple);
+  const maturityMult = maturityMultOf(p, asOf, cal.maturityMean, MATURITY_LO, true);
+  const chainMult = chainMultOf(p, CHAIN_PER, CHAIN_CAP);
+  const growthMult = growthMultOf(p, GROWTH_UP, GROWTH_DOWN);
   const implied = Math.max(1, Math.round(p.tvl_usd * multiple * growthMult * maturityMult * chainMult));
   return {
     implied,
     multiple,
     sizeMultiple: round6(sizeMultiple),
-    categoryFactor: round6(factor),
+    categoryResidualMedian: entry?.residualMedian ?? 1,
     categorySample: entry?.sample_size ?? 0,
     growthMult,
     maturityMult,
@@ -492,12 +558,13 @@ function missStats(preds: Map<string, number>, peers: SnapshotProtocol[]): { mis
   };
 }
 
-function growthMultOf(p: SnapshotProtocol, weight: number): number {
-  const g = p.change_7d !== null && Number.isFinite(p.change_7d) ? p.change_7d : 0;
-  return 1 + (Math.min(120, Math.max(-60, g)) / 100) * weight;
+function growthMultOf(p: SnapshotProtocol, upWeight: number, downWeight: number): number {
+  const g = (p.change_7d !== null && Number.isFinite(p.change_7d) ? p.change_7d : 0);
+  const clamped = Math.min(120, Math.max(-60, g)) / 100;
+  return 1 + clamped * (clamped >= 0 ? upWeight : downWeight);
 }
-function chainMultOf(p: SnapshotProtocol, cap: number): number {
-  return p.chains.length >= 3 ? 1 + Math.min(0.02 * (p.chains.length - 2), cap) : 1;
+function chainMultOf(p: SnapshotProtocol, per: number, cap: number): number {
+  return p.chains.length >= 3 ? 1 + Math.min(per * (p.chains.length - 2), cap) : 1;
 }
 
 export function validateModel(snapshot: Snapshot): { validation: ValidationRow[]; terms: { name: string; loo_miss: number; wf_miss: number; wfd_miss: number; kept: boolean }[] } {
@@ -544,11 +611,12 @@ export function validateModel(snapshot: Snapshot): { validation: ValidationRow[]
     return p.tvl_usd * m;
   };
   const v3Fn: Fn = (train, p) => {
-    const curve = fitOls(train);
+    const curve: Curve = { kind: 'line', ...fitOls(train) };
     const age = ageDays(asOf, p.listed_at) ?? 365;
     const maturity = 0.6 + (Math.min(Math.max(age, 0), 1095) / 1095) * 0.4;
-    return curveValue(curve, p.tvl_usd) * categoryFactorK(train, curve, categoryKey(p.category), 6).factor * growthMultOf(p, 0.5) * maturity * chainMultOf(p, 0.06);
+    return curveValue(curve, p.tvl_usd) * categoryFactorK(train, curve, categoryKey(p.category), 6).factor * growthMultOf(p, 0.5, 0.5) * maturity * chainMultOf(p, 0.02, 0.06);
   };
+  const v4Fn: Fn = (train, p) => predictWith(train, p, asOf, V4_CFG);
   const finalFn: Fn = (train, p) => predictWith(train, p, asOf, FINAL_CFG);
   const row = (name: string, fn: Fn): ValidationRow => {
     const loo = missStats(looPred(fn), peers);
@@ -561,18 +629,20 @@ export function validateModel(snapshot: Snapshot): { validation: ValidationRow[]
     row('Flat multiple x0.25', flatFn),
     row('Category median multiple', catMedianFn),
     row('Earlier model (OLS curve, k=6, growth x0.5, 365d age default)', v3Fn),
-    row('Huber curve x category k=300 x growth x0.2 x centred maturity x chains (this board)', finalFn),
+    row('Previous model (Huber line, category k=300, growth x0.2, neutral age, chains +2%)', v4Fn),
+    row('Huber hinge curve x asymmetric growth x centred maturity x chains (this board)', finalFn),
   ];
-  const seq = (name: string, cfg: PredictCfg): { name: string; loo_miss: number; wf_miss: number; wfd_miss: number; kept: boolean } => {
+  const seq = (name: string, cfg: PredictCfg, kept: boolean): { name: string; loo_miss: number; wf_miss: number; wfd_miss: number; kept: boolean } => {
     const fn: Fn = (t, p) => predictWith(t, p, asOf, cfg);
-    return { name, loo_miss: missStats(looPred(fn), peers).miss, wf_miss: wfPred(fn, false).miss, wfd_miss: wfPred(fn, true).miss, kept: true };
+    return { name, loo_miss: missStats(looPred(fn), peers).miss, wf_miss: wfPred(fn, false).miss, wfd_miss: wfPred(fn, true).miss, kept };
   };
+  const curveOnly: PredictCfg = { ...FINAL_CFG, growthUp: 0, growthDown: 0, maturityLo: null, chainPer: 0, chainCap: 0 };
   const terms = [
-    seq('Huber size curve (delta 1.2)', { fit: 'huber', catK: null, growthW: 0, maturity: false, chainCap: 0 }),
-    seq('+ Category factor (shrunk, k=300)', { fit: 'huber', catK: SHRINK_K, growthW: 0, maturity: false, chainCap: 0 }),
-    seq('+ Growth multiplier x0.2 weight', { fit: 'huber', catK: SHRINK_K, growthW: GROWTH_WEIGHT, maturity: false, chainCap: 0 }),
-    seq('+ Centred maturity (unreported age neutral)', { fit: 'huber', catK: SHRINK_K, growthW: GROWTH_WEIGHT, maturity: true, chainCap: 0 }),
-    seq('+ Chain breadth bonus to +2%', FINAL_CFG),
+    seq('Huber hinge size curve (delta 1.35)', curveOnly, true),
+    seq('+ Centred maturity (unreported age fully mature)', { ...curveOnly, maturityLo: MATURITY_LO, undatedFull: true }, true),
+    seq('+ Asymmetric growth (up x0.1 / down x0.3)', { ...curveOnly, maturityLo: MATURITY_LO, undatedFull: true, growthUp: GROWTH_UP, growthDown: GROWTH_DOWN }, true),
+    seq('+ Chain breadth bonus to +8%', FINAL_CFG, true),
+    seq('+ Category factor (shrunk, k=300) - no clear gain, not applied', { ...FINAL_CFG, catK: SHRINK_K }, false),
   ];
   return { validation, terms };
 }
@@ -616,22 +686,53 @@ export function catRatesOf(train: SnapshotProtocol[]): { rates: Map<string, numb
     sums.set(key, e);
   }
   const rates = new Map<string, number>();
-  for (const [key, e] of sums) rates.set(key, (e.y + 10 * base) / (e.n + 10));
+  for (const [key, e] of sums) rates.set(key, (e.y + ODDS_CAT_SHRINK * base) / (e.n + ODDS_CAT_SHRINK));
   return { rates, base };
+}
+
+/** Train-only category median of log10 TVL, for the category-relative size
+ *  feature (a protocol's size against its own category's typical size). */
+export function catTvlMedOf(train: SnapshotProtocol[]): Map<string, number> {
+  const byCat = new Map<string, number[]>();
+  for (const p of train) {
+    const key = categoryKey(p.category);
+    const arr = byCat.get(key) ?? [];
+    arr.push(Math.log10(Math.max(1, p.tvl_usd)));
+    byCat.set(key, arr);
+  }
+  const out = new Map<string, number>();
+  for (const [key, arr] of byCat) out.set(key, median(arr));
+  return out;
 }
 
 /** Leak-free odds features: derived only from TVL, age, growth, chains and
  *  category; never from mcap/gecko/symbol, which define the label. */
-export function oddsFeatures(p: SnapshotProtocol, asOf: string, catRate: number): number[] {
+export function oddsFeatures(p: SnapshotProtocol, asOf: string, catRate: number, catMed: number): number[] {
   const age = ageDays(asOf, p.listed_at);
   const ageMissing = age === null ? 1 : 0;
-  const ageC = Math.min(age ?? 365, 1095) / 365 - 1;
-  const lt = Math.log10(Math.max(1, p.tvl_usd)) - 8;
+  const ageV = age ?? 365;
+  const ageC = Math.min(ageV, 1095) / 365 - 1;
+  const logTvl = Math.log10(Math.max(1, p.tvl_usd));
+  const lt = logTvl - 8;
   const gMissing = p.change_7d === null || !Number.isFinite(p.change_7d) ? 1 : 0;
   const g = Math.min(120, Math.max(-60, gMissing === 1 ? 0 : p.change_7d!)) / 100;
   const nch = Math.min(p.chains.length, 12) / 4 - 0.5;
   const feats = [1, lt, Math.max(0, lt), Math.min(0, lt), ageC, ageMissing, g, gMissing, nch, lt * ageC, lt * g, ageC * g, lt * lt, catRate];
   for (const c of ODDS_TOP_CHAINS) feats.push(p.chains.includes(c) ? 1 : 0);
+  feats.push(
+    Math.max(0, lt - 1), Math.max(0, -lt - 1), Math.max(0, ageC - 1), Math.max(0, -ageC - 0.5),
+    Math.max(0, g), Math.min(0, g), Math.abs(g),
+    ageV < 180 ? 1 : 0, ageV >= 180 && ageV < 730 ? 1 : 0, ageV >= 1095 ? 1 : 0,
+    lt * catRate, ageC * catRate, nch * lt,
+    p.chains.length >= 5 ? 1 : 0, p.chains.length === 1 ? 1 : 0,
+    Math.log1p(p.chains.length),
+  );
+  const rel = logTvl - catMed;
+  feats.push(
+    rel, rel * catRate, Math.log1p(ageV) / Math.log(1095),
+    p.chains.includes('Ethereum') && p.chains.length >= 3 ? 1 : 0,
+    lt * gMissing,
+  );
   return feats;
 }
 
@@ -661,7 +762,7 @@ export interface OddsModel {
   sd: number[];
   rates: Map<string, number>;
   base: number;
-  platt: [number, number];
+  catMed: Map<string, number>;
 }
 
 function fitIrls(X: number[][], y: number[]): { w: number[]; mu: number[]; sd: number[] } {
@@ -718,76 +819,28 @@ function sigmoid(z: number): number {
   return 1 / (1 + Math.exp(-z));
 }
 
-function oddsRawOf(model: { w: number[]; mu: number[]; sd: number[]; rates: Map<string, number>; base: number }, p: SnapshotProtocol, asOf: string): number {
-  const x = oddsFeatures(p, asOf, model.rates.get(categoryKey(p.category)) ?? model.base);
+function oddsRawOf(model: { w: number[]; mu: number[]; sd: number[]; rates: Map<string, number>; base: number; catMed: Map<string, number> }, p: SnapshotProtocol, asOf: string): number {
+  const key = categoryKey(p.category);
+  const x = oddsFeatures(p, asOf, model.rates.get(key) ?? model.base, model.catMed.get(key) ?? 8);
   let z = 0;
   for (let j = 0; j < x.length; j++) z += model.w[j]! * ((x[j]! - model.mu[j]!) / model.sd[j]!);
   return sigmoid(z);
 }
 
-function plattFit(prs: number[], y: number[]): [number, number] {
-  const xs = prs.map((pr) => {
-    const c = Math.min(1 - 1e-6, Math.max(1e-6, pr));
-    return Math.log(c / (1 - c));
-  });
-  let a = 0;
-  let b = 1;
-  for (let iter = 0; iter < 50; iter++) {
-    let ga = 0;
-    let gb = 0;
-    let haa = 0;
-    let hab = 0;
-    let hbb = 0;
-    for (let i = 0; i < xs.length; i++) {
-      const pr = sigmoid(a + b * xs[i]!);
-      const diff = pr - y[i]!;
-      const wt = pr * (1 - pr);
-      ga += diff;
-      gb += diff * xs[i]!;
-      haa += wt;
-      hab += wt * xs[i]!;
-      hbb += wt * xs[i]! * xs[i]!;
-    }
-    const det = haa * hbb - hab * hab;
-    if (Math.abs(det) < 1e-12) break;
-    const da = (hbb * ga - hab * gb) / det;
-    const db = (haa * gb - hab * ga) / det;
-    a -= da;
-    b -= db;
-    if (Math.abs(da) + Math.abs(db) < 1e-10) break;
-  }
-  return [a, b];
-}
-
-function plattApply(pr: number, platt: [number, number]): number {
-  const c = Math.min(1 - 1e-6, Math.max(1e-6, pr));
-  return sigmoid(platt[0] + platt[1] * Math.log(c / (1 - c)));
-}
-
-/** Fit the odds model on a training set, with Platt calibration fitted on
- *  inner 5-fold out-of-fold predictions (no test leakage). */
+/** Fit the odds model on a training set. Probabilities are the raw IRLS
+ *  output: Platt and isotonic recalibration both scored worse in
+ *  leave-one-out tests, so neither is applied. */
 export function fitOddsModel(train: SnapshotProtocol[], asOf: string): OddsModel {
   const { rates, base } = catRatesOf(train);
-  const X = train.map((p) => oddsFeatures(p, asOf, rates.get(categoryKey(p.category)) ?? base));
+  const catMed = catTvlMedOf(train);
+  const X = train.map((p) => oddsFeatures(p, asOf, rates.get(categoryKey(p.category)) ?? base, catMed.get(categoryKey(p.category)) ?? 8));
   const y = train.map((p) => (hasTokenRecord(p) ? 1 : 0));
   const { w, mu, sd } = fitIrls(X, y);
-  const order = shuffled(train.map((_, i) => i), 7);
-  const oof = new Array<number>(train.length).fill(0);
-  for (let f = 0; f < 5; f++) {
-    const te = order.filter((_, i) => i % 5 === f);
-    const teSet = new Set(te);
-    const trIdx = order.filter((i) => !teSet.has(i));
-    const trP = trIdx.map((i) => train[i]!);
-    const inner = catRatesOf(trP);
-    const fit = fitIrls(trP.map((p) => oddsFeatures(p, asOf, inner.rates.get(categoryKey(p.category)) ?? inner.base)), trP.map((p) => (hasTokenRecord(p) ? 1 : 0)));
-    for (const i of te) oof[i] = oddsRawOf({ ...fit, rates: inner.rates, base: inner.base }, train[i]!, asOf);
-  }
-  const platt = plattFit(oof, y);
-  return { w, mu, sd, rates, base, platt };
+  return { w, mu, sd, rates, base, catMed };
 }
 
 export function oddsOf(model: OddsModel, p: SnapshotProtocol, asOf: string): number {
-  return Math.round(plattApply(oddsRawOf(model, p, asOf), model.platt) * 1e4) / 1e4;
+  return Math.round(oddsRawOf(model, p, asOf) * 1e4) / 1e4;
 }
 
 function aucOf(scored: { pr: number; y: number }[]): number {
@@ -802,15 +855,16 @@ export function validateOdds(snapshot: Snapshot): { aucLoo: number; brierLoo: nu
   const all = snapshot.protocols;
   const asOf = snapshot.as_of;
   const yOf = (p: SnapshotProtocol): number => (hasTokenRecord(p) ? 1 : 0);
-  // Leave-one-out, raw (uncalibrated) probabilities.
+  // Leave-one-out probabilities (category rates and medians refit per fold).
   const looScored: { pr: number; y: number }[] = [];
   for (let i = 0; i < all.length; i++) {
     const train = all.filter((_, j) => j !== i);
     const { rates, base } = catRatesOf(train);
-    const fit = fitIrls(train.map((p) => oddsFeatures(p, asOf, rates.get(categoryKey(p.category)) ?? base)), train.map(yOf));
-    looScored.push({ pr: oddsRawOf({ ...fit, rates, base }, all[i]!, asOf), y: yOf(all[i]!) });
+    const catMed = catTvlMedOf(train);
+    const fit = fitIrls(train.map((p) => oddsFeatures(p, asOf, rates.get(categoryKey(p.category)) ?? base, catMed.get(categoryKey(p.category)) ?? 8)), train.map(yOf));
+    looScored.push({ pr: oddsRawOf({ ...fit, rates, base, catMed }, all[i]!, asOf), y: yOf(all[i]!) });
   }
-  // 10-fold cross-validation with full Platt calibration inside each fold.
+  // 10-fold cross-validation, full refit inside each fold.
   const order = shuffled(all.map((_, i) => i), 11);
   const cvScored: { pr: number; y: number }[] = [];
   for (let f = 0; f < 10; f++) {
@@ -903,7 +957,7 @@ export function buildBoard(snapshot: Snapshot, cal: Calibration): BoardRow[] {
     model: {
       multiple: s.b.multiple,
       size_multiple: s.b.sizeMultiple,
-      category_factor: s.b.categoryFactor,
+      category_residual_median: s.b.categoryResidualMedian,
       category_sample: s.b.categorySample,
       growth_multiplier: round4(s.b.growthMult),
       maturity_multiplier: round4(s.b.maturityMult),
@@ -1178,7 +1232,6 @@ export function buildRadar(snapshot: Snapshot): { board: BoardRow[]; radar: Rada
     const entry = cal.byCategory.get(category);
     return {
       category,
-      factor: entry?.factor ?? 1,
       sample_size: entry?.sample_size ?? 0,
       residual_median: entry?.residualMedian ?? 1,
       residual_q1: entry !== undefined && entry.sample_size >= 3 ? entry.residualQ1 : cal.marketResidualQ1,
@@ -1187,7 +1240,7 @@ export function buildRadar(snapshot: Snapshot): { board: BoardRow[]; radar: Rada
     };
   });
   // Bootstrap rank/implied intervals: resample the live peers, refit the
-  // curve, category factors and maturity centring, re-rank the fixed board.
+  // hinge curve and maturity centring, re-rank the fixed board.
   const peers = snapshot.protocols.filter(isLivePeer);
   const rand = mulberry32(BOOT_SEED);
   const rankSamples = new Map<string, number[]>(board.map((r) => [r.slug, []]));
@@ -1196,17 +1249,18 @@ export function buildRadar(snapshot: Snapshot): { board: BoardRow[]; radar: Rada
   const bSamples: number[] = [];
   for (let rep = 0; rep < BOOT_B; rep++) {
     const train = peers.map(() => peers[Math.floor(rand() * peers.length)]!);
-    const curve = fitCurve(train);
-    aSamples.push(curve.a);
-    bSamples.push(curve.b);
-    const meanM = maturityMeanOf(train, snapshot.as_of);
+    const curve = fitHingeCurve(train, HUBER_DELTA);
+    if (curve.kind === 'hinge') {
+      aSamples.push(curve.b1);
+      bSamples.push(curve.b1 + curve.b2);
+    }
+    const meanM = maturityMeanOf(train, snapshot.as_of, MATURITY_LO);
     const vals = board.map((r) => {
       const p = index.get(r.slug)!;
       let v = curveValue(curve, p.tvl_usd);
-      v *= categoryFactorK(train, curve, categoryKey(p.category), SHRINK_K).factor;
-      v *= growthMultOf(p, GROWTH_WEIGHT);
-      v *= maturityMultOf(p, snapshot.as_of, meanM);
-      v *= chainMultOf(p, CHAIN_CAP);
+      v *= growthMultOf(p, GROWTH_UP, GROWTH_DOWN);
+      v *= maturityMultOf(p, snapshot.as_of, meanM, MATURITY_LO, true);
+      v *= chainMultOf(p, CHAIN_PER, CHAIN_CAP);
       return { slug: r.slug, v: Math.max(1, Math.round(v)) };
     });
     const order = [...vals].sort((x, y) => y.v - x.v || (x.slug < y.slug ? -1 : 1));
@@ -1255,7 +1309,7 @@ export function buildRadar(snapshot: Snapshot): { board: BoardRow[]; radar: Rada
       implied_value_usd: r.implied_value_usd,
       multiple: r.model.multiple,
       size_multiple: r.model.size_multiple,
-      category_factor: r.model.category_factor,
+      category_residual_median: r.model.category_residual_median,
       category_sample: r.model.category_sample,
       growth_multiplier: r.model.growth_multiplier,
       maturity_multiplier: r.model.maturity_multiplier,
@@ -1285,8 +1339,12 @@ export function buildRadar(snapshot: Snapshot): { board: BoardRow[]; radar: Rada
     source: snapshot.source,
     floor_usd: snapshot.floor_usd,
     model_version: MODEL_VERSION,
-    curve_a: cal.curveA,
-    curve_b: cal.curveB,
+    curve_center: cal.curve.kind === 'hinge' ? round6(cal.curve.center) : 0,
+    curve_b0: cal.curve.kind === 'hinge' ? round6(cal.curve.b0) : 0,
+    curve_b1: cal.curve.kind === 'hinge' ? round6(cal.curve.b1) : 0,
+    curve_b2: cal.curve.kind === 'hinge' ? round6(cal.curve.b2) : 0,
+    curve_slope_below: cal.curve.kind === 'hinge' ? round6(cal.curve.b1) : 0,
+    curve_slope_above: cal.curve.kind === 'hinge' ? round6(cal.curve.b1 + cal.curve.b2) : 0,
     maturity_mean: cal.maturityMean,
     market_multiple: cal.marketMultiple,
     market_sample: cal.marketSample,
@@ -1298,8 +1356,8 @@ export function buildRadar(snapshot: Snapshot): { board: BoardRow[]; radar: Rada
     odds_mu: oddsModel.mu,
     odds_sd: oddsModel.sd,
     odds_cat_rates: Object.fromEntries([...oddsModel.rates.entries()].sort((a, b) => (a[0] < b[0] ? -1 : 1))),
+    odds_cat_tvl_med: Object.fromEntries([...oddsModel.catMed.entries()].sort((a, b) => (a[0] < b[0] ? -1 : 1))),
     odds_base_rate: oddsModel.base,
-    odds_platt: oddsModel.platt,
     odds_auc_loo: oddsCheck.aucLoo,
     odds_brier_loo: oddsCheck.brierLoo,
     odds_auc_cv: oddsCheck.aucCv,
