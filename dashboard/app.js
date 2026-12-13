@@ -18,9 +18,9 @@ function fmtAge(days) { return days === null || days === undefined ? 'unreported
 function fmtMult(m) { return '×' + Number(m).toFixed(4); }
 function impliedOf(row) {
 var gClamped = Math.min(120, Math.max(-60, row.growth_reported ? row.change_7d : 0)) / 100;
-var growthMult = 1 + gClamped * (gClamped >= 0 ? 0.1 : 0.3);
-var maturity = row.age_reported ? (0.5 + (Math.min(Math.max(row.age_days, 0), 1095) / 1095) * 0.5) / DATA.maturity_mean : 1 / DATA.maturity_mean;
-var chainMult = row.chains.length >= 3 ? 1 + Math.min(0.04 * (row.chains.length - 2), 0.08) : 1;
+var growthMult = 1 + gClamped * (gClamped >= 0 ? 0.1 : 0.45) + (gClamped < -0.1 ? 0.7 * (gClamped + 0.1) : 0);
+var maturity = row.age_reported ? (0.55 + (Math.min(Math.max(row.age_days, 0), 1095) / 1095) * 0.45) / DATA.maturity_mean : 1 / DATA.maturity_mean;
+var chainMult = row.chains.length >= 2 ? 1 + Math.min(0.05 * (row.chains.length - 1), 0.12) : 1;
 return Math.max(1, Math.round(row.tvl_usd * row.multiple * growthMult * maturity * chainMult));
 }
 var ODDS_CHAINS = ['Ethereum', 'Arbitrum', 'Binance', 'Base', 'Solana', 'Avalanche', 'Polygon', 'Optimism', 'Bitcoin'];
@@ -41,7 +41,10 @@ var x = [1, lt, Math.max(0, lt), Math.min(0, lt), ageC, ageMissing, g, gMissing,
 ODDS_CHAINS.forEach(function (c) { x.push(row.chains.indexOf(c) >= 0 ? 1 : 0); });
 x.push(Math.max(0, lt - 1), Math.max(0, -lt - 1), Math.max(0, ageC - 1), Math.max(0, -ageC - 0.5), Math.max(0, g), Math.min(0, g), Math.abs(g), ageV < 180 ? 1 : 0, ageV >= 180 && ageV < 730 ? 1 : 0, ageV >= 1095 ? 1 : 0, lt * rate, ageC * rate, nch * lt, row.chains.length >= 5 ? 1 : 0, row.chains.length === 1 ? 1 : 0, Math.log1p(row.chains.length));
 var rel = logTvl - catMed;
-x.push(rel, rel * rate, Math.log1p(ageV) / Math.log(1095), row.chains.indexOf('Ethereum') >= 0 && row.chains.length >= 3 ? 1 : 0, lt * gMissing);
+var catGrowthMed = DATA.odds_cat_growth_med[row.category || 'Other'];
+if (catGrowthMed === undefined) catGrowthMed = 0;
+var relG = g - catGrowthMed;
+x.push(rel, rel * rate, Math.log1p(ageV) / Math.log(1095), row.chains.indexOf('Ethereum') >= 0 && row.chains.length >= 3 ? 1 : 0, lt * gMissing, relG, relG * rate);
 var z = 0;
 for (var j = 0; j < x.length; j++) z += DATA.odds_weights[j] * ((x[j] - DATA.odds_mu[j]) / DATA.odds_sd[j]);
 var raw = 1 / (1 + Math.exp(-z));
@@ -324,7 +327,7 @@ tbody.appendChild(tr);
 return el('div', { class: 'panel' },
 el('div', { class: 'table-wrap' },
 el('table', null,
-el('caption', { class: 'sub', text: 'Ranked by conditional implied value (TVL × hinge size multiple × growth × maturity × chains). Expected = implied × odds. WATCHLIST is the 40-protocol floor; EARLY sits outside it. Select a row for breakdown and plan; pin up to three to compare.' }),
+el('caption', { class: 'sub', text: 'Ranked by conditional implied value (TVL × hinge multiple × growth × maturity × chains). Expected = implied × odds. Select a row for breakdown and plan; pin up to three to compare.' }),
 el('thead', null, el('tr', null,
 sortHeader('implied', 'Rank'),
 sortHeader('name', 'Protocol'),
@@ -378,7 +381,7 @@ return el('table', { class: 'cal' }, el('thead', null, el('tr', null, head.map(f
 }
 var v = DATA.validation;
 return el('section', { class: 'panel method' },
-el('h2', { text: 'Methodology: fitted, held-out tested, all 758 accounted for' }),
+el('h2', { text: 'Methodology: fitted, held-out tested, all 758' }),
 el('div', { class: 'grid' },
 el('div', null,
 el('div', { class: 'formula' },
@@ -386,19 +389,19 @@ el('div', { class: 'formula' },
 el('br'),
 'size multiple = exp(' + DATA.curve_b0 + ' + ' + DATA.curve_b1 + ' × (ln TVL − ' + DATA.curve_center + ') + ' + DATA.curve_b2 + ' × max(0, ln TVL − ' + DATA.curve_center + ')) / TVL, Huber hinge fit (δ=1.35) on ' + DATA.market_sample + ' peers (slope ' + DATA.curve_slope_below + ' below centre, ' + DATA.curve_slope_above + ' above)',
 el('br'),
-'growth = 1 + clamp(7d, −60, 120)/100 × (0.1 up, 0.3 down) · maturity = (0.5 + min(age, 1095)/1095 × 0.5) / ' + DATA.maturity_mean + ', fully mature if age unreported · chains = 1 + min(4%×(chains−2), 8%)',
+'growth = 1 + clamp(7d, −60, 120)/100 × (0.1 up, 0.45 down) + 0.7 × fall below −10% · maturity = (0.55 + min(age, 1095)/1095 × 0.45) / ' + DATA.maturity_mean + ', fully mature if unreported · chains = 1 + min(5%×(chains−1), 12%)',
 el('br'),
-'odds = IRLS logistic, leak-free features (piecewise log TVL, age/growth + missing flags, interactions, category rate and relative TVL, main chains), all 758 · expected = implied × odds'
+'odds = IRLS logistic, leak-free features (log TVL, age/growth + missing flags, interactions, category rate, relative TVL/growth, main chains), all 758 · expected = implied × odds'
 ),
 el('h3', { text: 'Held-out tests on live peers (market-cap prediction)' }),
 table(['Model', 'LOO miss', 'Walk-fwd (dated)', 'Walk-fwd (all)', 'Split-half'], v.map(function (x) { return trow([[x.name], ['×' + x.loo_miss + ' (' + x.loo_within2 + '%)', 'num'], ['×' + x.wfd_miss, 'num'], ['×' + x.wf_miss, 'num'], ['×' + x.split_miss.join(' / ×'), 'num']]); })),
-el('p', { class: 'sub', text: 'Miss = max(pred/actual, actual/pred), median; % = within 2×. LOO refits 128 times. Walk-forward trains on the earlier-listed half, tests the later. Split-half: slug-hash halves, both ways. This board ×' + v[4].loo_miss + ' LOO vs previous ×' + v[3].loo_miss + ', earlier ×' + v[2].loo_miss + ', flat ×' + v[0].loo_miss + '.' }),
+el('p', { class: 'sub', text: 'Miss = median max(pred/actual, actual/pred); % within 2×. LOO refits 128×. Walk-forward: earlier-listed half trains, later tests. Split-half both ways. This board ×' + v[4].loo_miss + ' LOO vs previous ×' + v[3].loo_miss + ', earlier ×' + v[2].loo_miss + ', flat ×' + v[0].loo_miss + '.' }),
 el('h3', { text: 'Every term passed two held-out tests at shipped weight' }),
 table(['Term (in sequence)', 'LOO', 'Walk-fwd', 'Walk-fwd dated', 'Verdict'], DATA.terms.map(function (t) { return trow([[t.name], ['×' + t.loo_miss, 'num'], ['×' + t.wf_miss, 'num'], ['×' + t.wfd_miss, 'num'], [t.kept ? 'kept' : 'not applied', 'sub']]); })),
-el('p', { class: 'sub', text: 'Changed vs the previous model on this evidence: Huber line → hinge curve, growth ×0.2 → asymmetric, unreported age neutral → fully mature, chain cap 2% → 8%, category factor dropped (no clear gain).' }),
+el('p', { class: 'sub', text: 'Changed vs previous: growth downside 0.3 → 0.45 + 0.7 slope below −10%, maturity floor 0.5 → 0.55, chains from 3rd (+4% to 8%) → 2nd (+5% to 12%), odds + category-relative growth. Walk-forward within-2× 12/64 → 14/64.' }),
 el('h3', { text: 'Peer odds: calibration' }),
 table(['Predicted (decile mean)', 'Observed share', 'n'], DATA.odds_bins.map(function (b) { return trow([[String(b.pred), 'num'], [String(b.obs), 'num'], [String(b.n), 'num']]); })),
-el('p', { class: 'sub', text: 'LOO AUC ' + DATA.odds_auc_loo + ', Brier ' + DATA.odds_brier_loo + '; 10-fold AUC ' + DATA.odds_auc_cv + ', Brier ' + DATA.odds_brier_cv + ' vs base ' + DATA.odds_base_brier + '. Platt/isotonic recalibration scored worse in LOO, so probabilities ship raw. Odds size positions, not launch predictions.' })
+el('p', { class: 'sub', text: 'LOO AUC ' + DATA.odds_auc_loo + ', Brier ' + DATA.odds_brier_loo + '; 10-fold AUC ' + DATA.odds_auc_cv + ', Brier ' + DATA.odds_brier_cv + ' vs base ' + DATA.odds_base_brier + '. Recalibration scored worse in LOO; probabilities ship raw. Odds size positions, not launch predictions.' })
 ),
 el('div', null,
 el('h3', { text: 'All 758, by lane' }),
@@ -406,7 +409,7 @@ table(['Lane', 'Count'], DATA.ledger.map(function (l) { return trow([[l.lane], [
 el('h3', { text: 'Category peer evidence (shown, not applied)' }),
 table(['Category', 'Peer residual median', 'Live n', 'Peer residual range'], DATA.calibration.map(function (c) { return trow([[c.category], ['×' + Number(c.residual_median).toFixed(3)], [String(c.sample_size), 'num'], ['IQR ' + Number(c.residual_q1).toFixed(2) + '–' + Number(c.residual_q3).toFixed(2), 'sub']]); })),
 el('ul', null,
-el('li', null, el('b', { text: 'Farm verdicts and plan caps. ' }), 'Five screens: odds ≥40%, implied ≥$20M, 7d ≥0, TVL ≥$50M, multiple ≥×0.05. FARM 4–5, THIN 2–3, SKIP 0–1 or 7d past −25%. Plan cap on $10,000: FARM 5%, THIN 2%, SKIP 0.5%. Net/hour = (expected gross − high-end gas) / active hours; gross shares expected value pro-rata to position/(TVL+position).'),
+el('li', null, el('b', { text: 'Farm verdicts and plan caps. ' }), 'Five screens: odds ≥40%, implied ≥$20M, 7d ≥0, TVL ≥$50M, multiple ≥×0.05. FARM 4–5, THIN 2–3, SKIP 0–1 or 7d past −25%. Plan cap on $10,000: FARM 5%, THIN 2%, SKIP 0.5%. Net/hour = (expected gross − high gas) / active hours.'),
 el('li', null, el('b', { text: 'Bootstrap intervals. ' }), 'Rank/implied ranges are 5–95% percentiles over ' + DATA.boot_b + ' resamples, full refits (slope sd: below ±' + DATA.boot_a_sd + ', above ±' + DATA.boot_b_sd + '; median rank width ' + DATA.boot_rank_width_median + '). Category quartiles remain in each detail as evidence.'),
 el('li', null, el('b', { text: 'Limits. ' }), '7d growth is noisy, clamped, downweighted. Age is the DefiLlama tracking start, not launch; unreported growth counts 0%, unreported age fully mature, both flagged. Live ratios span ×' + Number(DATA.live_ratio_min).toFixed(4) + '–×' + Number(DATA.live_ratio_max).toFixed(1) + ', so robust fitting carries calibration.'),
 el('li', null, el('b', { text: 'Wording. ' }), '“Records no token” is the snapshot record only; a protocol may still have a token its record lacks. Sealed snapshot ' + DATA.as_of + '; same bytes score every run.')
@@ -681,7 +684,7 @@ fact('Farm verdict', row.farm_verdict + ' · ' + row.verdict_points + '/5 screen
 )
 ));
 dialog.appendChild(el('section', { class: 'detail-section' },
-el('div', { class: 'risk', text: 'Risk note: “records no token” is only the snapshot’s record, not a launch guarantee. Farming can lose money to contract bugs, market moves, lock-ups and eligibility rules. Verify links from the protocol’s own site; never pay anyone to claim.' })
+el('div', { class: 'risk', text: 'Risk note: “records no token” is only the snapshot’s record, not a launch guarantee. Farming can lose money; verify links from the protocol’s own site, never pay anyone to claim.' })
 ));
 if (typeof dialog.showModal === 'function') {
 if (!dialog.open) dialog.showModal();
