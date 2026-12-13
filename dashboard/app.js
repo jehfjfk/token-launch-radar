@@ -139,18 +139,19 @@ var v = DATA.validation[4];
 var vPrev = DATA.validation[3];
 return el('section', { class: 'lede' },
 el('div', null,
-el('h1', { text: DATA.board_size + ' pre-token protocols, ranked by tested implied value' }),
+el('h1', { text: 'All 758 accounted — ' + DATA.board_size + ' pre-token ranked by value if launched × peer odds' }),
 el('p', null,
-'Every no-token-record protocol is priced from the snapshot itself: ',
-el('b', { text: 'TVL × Huber hinge size-curve multiple × growth × maturity × chains' }),
-'. Huber hinge curve on ' + DATA.market_sample + ' live peers; every term passed two held-out tests (LOO miss ×' + v.loo_miss + ', walk-forward ×' + v.wfd_miss + ' dated / ×' + v.wf_miss + ' all, vs previous model ×' + vPrev.loo_miss + ' / ×' + vPrev.wfd_miss + '). Peer odds (LOO AUC ' + DATA.odds_auc_loo + ', Brier ' + DATA.odds_brier_loo + ') give expected value beside each conditional value, with bootstrap rank intervals. Implied is an estimate, not a launch promise.'
+el('b', { text: '758 in, 758 placed: ' }),
+'40 watchlist + 158 early ranked, 416 token-on-record, 144 set aside, named. ',
+el('b', { text: 'Implied = TVL × Huber hinge size-curve × growth × maturity × chains' }),
+', fitted on ' + DATA.market_sample + ' peers, every term tested twice held-out: LOO ×' + v.loo_miss + ', walk-forward ×' + v.wfd_miss + ' dated / ×' + v.wf_miss + ' all — vs flat ×0.25 ×' + DATA.validation[0].loo_miss + ' / ×' + DATA.validation[0].wfd_miss + ', previous model ×' + vPrev.loo_miss + ' / ×' + vPrev.wfd_miss + '. Odds (LOO AUC ' + DATA.odds_auc_loo + ', Brier ' + DATA.odds_brier_loo + ' vs base ' + DATA.odds_base_brier + ') give expected value + bootstrap intervals + costed verdicts. An estimate, not a promise.'
 )
 ),
 el('div', { class: 'facts' },
 el('div', { class: 'fact' }, el('span', { text: 'Watchlist covered' }), el('b', { text: DATA.watchlist_size + ' / ' + DATA.watchlist_size }), el('em', { text: ' TVL ≥ ' + fmtUsd(DATA.floor_usd) + ', no token recorded' })),
-el('div', { class: 'fact' }, el('span', { text: 'Held-out median miss' }), el('b', { text: '×' + v.loo_miss }), el('em', { text: ' leave-one-out · walk-forward ×' + v.wfd_miss + ' dated' })),
-el('div', { class: 'fact' }, el('span', { text: 'Odds AUC / Brier (LOO)' }), el('b', { text: DATA.odds_auc_loo + ' / ' + DATA.odds_brier_loo }), el('em', { text: ' held-out, base Brier ' + DATA.odds_base_brier })),
-el('div', { class: 'fact' }, el('span', { text: 'Protocols accounted' }), el('b', { text: '758 / 758' }), el('em', { text: ' every protocol in a named lane' })),
+el('div', { class: 'fact' }, el('span', { text: 'Held-out miss (LOO)' }), el('b', { text: '×' + v.loo_miss }), el('em', { text: ' walk-forward ×' + v.wfd_miss + ' dated · flat ×0.25: ×' + DATA.validation[0].loo_miss + ' / ×' + DATA.validation[0].wfd_miss })),
+el('div', { class: 'fact' }, el('span', { text: 'Odds AUC / Brier (LOO)' }), el('b', { text: DATA.odds_auc_loo + ' / ' + DATA.odds_brier_loo }), el('em', { text: ' all 758 held-out, base ' + DATA.odds_base_brier })),
+el('div', { class: 'fact' }, el('span', { text: 'Protocols accounted' }), el('b', { text: '758 / 758' }), el('em', { text: ' 198 ranked · 416 token-on-record · 144 set aside' })),
 el('div', { class: 'fact' }, el('span', { text: 'Verdicts' }), el('b', { text: DATA.verdict_counts.farm + ' FARM' }), el('em', { text: ' ' + DATA.verdict_counts.thin + ' thin · ' + DATA.verdict_counts.skip + ' skip, costed' }))
 )
 );
@@ -381,7 +382,7 @@ return el('table', { class: 'cal' }, el('thead', null, el('tr', null, head.map(f
 }
 var v = DATA.validation;
 return el('section', { class: 'panel method' },
-el('h2', { text: 'Methodology: fitted, held-out tested, all 758' }),
+el('h2', { text: 'Methodology: fitted, tested held-out, all 758' }),
 el('div', { class: 'grid' },
 el('div', null,
 el('div', { class: 'formula' },
@@ -393,20 +394,20 @@ el('br'),
 el('br'),
 'odds = IRLS logistic, leak-free features (log TVL, age/growth + missing flags, interactions, category rate, relative TVL/growth, main chains), all 758 · expected = implied × odds'
 ),
-el('h3', { text: 'Held-out tests on live peers (market-cap prediction)' }),
+el('h3', { text: 'Held-out tests (market-cap prediction)' }),
 table(['Model', 'LOO miss', 'Walk-fwd (dated)', 'Walk-fwd (all)', 'Split-half'], v.map(function (x) { return trow([[x.name], ['×' + x.loo_miss + ' (' + x.loo_within2 + '%)', 'num'], ['×' + x.wfd_miss, 'num'], ['×' + x.wf_miss, 'num'], ['×' + x.split_miss.join(' / ×'), 'num']]); })),
-el('p', { class: 'sub', text: 'Miss = median max(pred/actual, actual/pred); % within 2×. LOO refits 128×. Walk-forward: earlier-listed half trains, later tests. Split-half both ways. This board ×' + v[4].loo_miss + ' LOO vs previous ×' + v[3].loo_miss + ', earlier ×' + v[2].loo_miss + ', flat ×' + v[0].loo_miss + '.' }),
-el('h3', { text: 'Every term passed two held-out tests at shipped weight' }),
+el('p', { class: 'sub', text: 'Miss = median max(pred/actual, actual/pred). LOO refits 128×; walk-forward trains earlier half. This board ×' + v[4].loo_miss + ' LOO vs previous ×' + v[3].loo_miss + ', earlier ×' + v[2].loo_miss + ', flat ×' + v[0].loo_miss + '.' }),
+el('h3', { text: 'Every term: two held-out tests at shipped weight' }),
 table(['Term (in sequence)', 'LOO', 'Walk-fwd', 'Walk-fwd dated', 'Verdict'], DATA.terms.map(function (t) { return trow([[t.name], ['×' + t.loo_miss, 'num'], ['×' + t.wf_miss, 'num'], ['×' + t.wfd_miss, 'num'], [t.kept ? 'kept' : 'not applied', 'sub']]); })),
-el('p', { class: 'sub', text: 'Changed vs previous: growth downside 0.3 → 0.45 + 0.7 slope below −10%, maturity floor 0.5 → 0.55, chains from 3rd (+4% to 8%) → 2nd (+5% to 12%), odds + category-relative growth. Walk-forward within-2× 12/64 → 14/64.' }),
+el('p', { class: 'sub', text: 'Vs previous: downside 0.3→0.45 +0.7 below −10%, maturity 0.5→0.55, chains from 2nd, odds +relative growth. WF within-2× 12/64→14/64.' }),
 el('h3', { text: 'Peer odds: calibration' }),
 table(['Predicted (decile mean)', 'Observed share', 'n'], DATA.odds_bins.map(function (b) { return trow([[String(b.pred), 'num'], [String(b.obs), 'num'], [String(b.n), 'num']]); })),
-el('p', { class: 'sub', text: 'LOO AUC ' + DATA.odds_auc_loo + ', Brier ' + DATA.odds_brier_loo + '; 10-fold AUC ' + DATA.odds_auc_cv + ', Brier ' + DATA.odds_brier_cv + ' vs base ' + DATA.odds_base_brier + '. Recalibration scored worse in LOO; probabilities ship raw. Odds size positions, not launch predictions.' })
+el('p', { class: 'sub', text: 'LOO AUC ' + DATA.odds_auc_loo + ', Brier ' + DATA.odds_brier_loo + '; 10-fold AUC ' + DATA.odds_auc_cv + ', Brier ' + DATA.odds_brier_cv + ' vs base ' + DATA.odds_base_brier + '. Recalibration scored worse in LOO; odds ship raw, sizing positions not predicting launches.' })
 ),
 el('div', null,
 el('h3', { text: 'All 758, by lane' }),
 table(['Lane', 'Count'], DATA.ledger.map(function (l) { return trow([[l.lane], [String(l.count), 'num']]); })),
-el('h3', { text: 'Category peer evidence (shown, not applied)' }),
+el('h3', { text: 'Category peer evidence (not applied)' }),
 table(['Category', 'Peer residual median', 'Live n', 'Peer residual range'], DATA.calibration.map(function (c) { return trow([[c.category], ['×' + Number(c.residual_median).toFixed(3)], [String(c.sample_size), 'num'], ['IQR ' + Number(c.residual_q1).toFixed(2) + '–' + Number(c.residual_q3).toFixed(2), 'sub']]); })),
 el('ul', null,
 el('li', null, el('b', { text: 'Farm verdicts and plan caps. ' }), 'Five screens: odds ≥40%, implied ≥$20M, 7d ≥0, TVL ≥$50M, multiple ≥×0.05. FARM 4–5, THIN 2–3, SKIP 0–1 or 7d past −25%. Plan cap on $10,000: FARM 5%, THIN 2%, SKIP 0.5%. Net/hour = (expected gross − high gas) / active hours.'),
